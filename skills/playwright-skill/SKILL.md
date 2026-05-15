@@ -326,6 +326,44 @@ const data = await helpers.extractTableData(page, 'table.results');
 
 See `lib/helpers.js` for full list.
 
+## Environment Variables
+
+Configure runtime behavior without editing scripts. Useful for CI, no-display servers, and identifying automated traffic.
+
+| Variable | Type | Default | Effect |
+|---|---|---|---|
+| `HEADLESS` | `true` / `1` / `false` / `0` | unset (visible) | Override `headless` launch option. `true` forces headless mode (no GUI); `false` forces visible. Invalid values are ignored. |
+| `PW_HEADER_NAME` + `PW_HEADER_VALUE` | string | unset | Add a single HTTP header to all requests (simple case). See [Custom HTTP Headers](#custom-http-headers). |
+| `PW_EXTRA_HEADERS` | JSON object | unset | Add multiple HTTP headers (advanced). See [Custom HTTP Headers](#custom-http-headers). |
+| `SLOW_MO` | integer (ms) | `0` | Delay between actions when using `helpers.launchBrowser()`. Helpful for visible debugging. |
+
+### Using `HEADLESS` in your scripts
+
+The skill defaults to visible browsers (`headless: false`) so users see what's happening. To let CI override this without editing the script, spread `getLaunchOptionsFromEnv()` after your default:
+
+```javascript
+// getLaunchOptionsFromEnv is auto-injected by run.js
+const browser = await chromium.launch({
+  headless: false,                     // default for local dev (visible)
+  ...getLaunchOptionsFromEnv()         // HEADLESS=true overrides on CI
+});
+```
+
+Run-time examples:
+
+```bash
+# Local (visible, default)
+cd $SKILL_DIR && node run.js /tmp/script.js
+
+# Force headless (CI, no-display server)
+HEADLESS=true cd $SKILL_DIR && node run.js /tmp/script.js
+
+# Force visible (override a script that hard-codes headless: true)
+HEADLESS=false cd $SKILL_DIR && node run.js /tmp/script.js
+```
+
+For environments with no display server (Linux CI runners), see [Troubleshooting → No display available](#troubleshooting).
+
 ## Custom HTTP Headers
 
 Configure custom headers for all HTTP requests via environment variables. Useful for:
@@ -387,12 +425,28 @@ For comprehensive Playwright API documentation, see [API_REFERENCE.md](API_REFER
 - **Custom headers** - Use `PW_HEADER_NAME`/`PW_HEADER_VALUE` env vars to identify automated traffic to your backend
 - **Use /tmp for test files** - Write to `/tmp/playwright-test-*.js`, never to skill directory or user's project
 - **Parameterize URLs** - Put detected/provided URL in a `TARGET_URL` constant at the top of every script
-- **DEFAULT: Visible browser** - Always use `headless: false` unless user explicitly asks for headless mode
-- **Headless mode** - Only use `headless: true` when user specifically requests "headless" or "background" execution
+- **DEFAULT: Visible browser** - Always use `headless: false` unless user explicitly asks for headless mode. Spread `...getLaunchOptionsFromEnv()` after the default so CI can override via `HEADLESS=true` without editing the script.
+- **Headless mode** - Only use `headless: true` when user specifically requests "headless" or "background" execution, or when `HEADLESS=true` env is set.
 - **Slow down:** Use `slowMo: 100` to make actions visible and easier to follow
 - **Wait strategies:** Use `waitForURL`, `waitForSelector`, `waitForLoadState` instead of fixed timeouts
 - **Error handling:** Always use try-catch for robust automation
 - **Console output:** Use `console.log()` to track progress and show what's happening
+
+## Security Model
+
+`run.js` executes generated scripts inside a **restricted `vm.Context` sandbox** — NOT raw `require()`. Allowed `require()` modules are whitelisted to: `playwright`, `fs`, `path`, `crypto`, `url`, `util`, `os`, and skill-local `./lib/*`. **`child_process`, `net`, `http`, `https` are blocked** to mitigate prompt-injection → arbitrary code execution risk.
+
+`process.env` exposed to scripts is **curated** (only `PW_*`, `GPM_*`, `HEADLESS`, `SLOW_MO`, `NODE_ENV`, `TZ`, `LANG`, `HOME`, `USER`, `USERNAME`, `PATH`). Random env vars like `SHELL`, `AWS_*` do NOT leak. `process.exit()` throws instead of killing the process.
+
+**Limitations:** `vm` is not a hard security boundary (per Node docs). Determined attackers can escape via prototype tricks; defense in depth still matters. For multi-tenant deployment use `isolated-vm` or subprocess with uid demotion.
+
+See [`self-explores/context/security/prompt-injection-repro.md`](../../self-explores/context/security/prompt-injection-repro.md) for threat model + repro + design notes.
+
+Run security tests:
+
+```bash
+cd $SKILL_DIR && node tests/security-sandbox.test.js
+```
 
 ## Troubleshooting
 
@@ -406,7 +460,21 @@ cd $SKILL_DIR && npm run setup
 Ensure running from skill directory via `run.js` wrapper
 
 **Browser doesn't open:**
-Check `headless: false` and ensure display available
+Check `headless: false` and ensure a display is available. On Linux CI / SSH without X, set `HEADLESS=true` or wrap with `xvfb-run` (see below).
+
+**No display available (CI, SSH, container):**
+Two options:
+
+```bash
+# Option A: run headless (no GUI needed)
+HEADLESS=true cd $SKILL_DIR && node run.js /tmp/script.js
+
+# Option B: virtual display with xvfb-run (keeps headless: false behavior)
+sudo apt-get install -y xvfb           # one-time
+xvfb-run -a node run.js /tmp/script.js
+```
+
+`HEADLESS=true` is preferred for speed; `xvfb-run` is useful when a test specifically needs a real display (e.g. screen recording, GPU-accelerated rendering).
 
 **Element not found:**
 Add wait: `await page.waitForSelector('.element', { timeout: 10000 })`

@@ -12,6 +12,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const vm = require('vm');
 const { execSync } = require('child_process');
 
 // Change to skill directory for proper module resolution
@@ -121,6 +122,8 @@ function wrapCodeIfNeeded(code) {
     return `
 const { chromium, firefox, webkit, devices } = require('playwright');
 const helpers = require('./lib/helpers');
+const gpm = require('./lib/gpm-bridge');
+const gpmParallel = require('./lib/gpm-bridge-parallel');
 
 // Extra headers from environment variables (if configured)
 const __extraHeaders = helpers.getExtraHeadersFromEnv();
@@ -141,6 +144,14 @@ function getContextOptionsWithHeaders(options = {}) {
     }
   };
 }
+
+/**
+ * Read launch options from environment (HEADLESS={true|1|false|0}).
+ * Spread into your launch() call so CI / no-display can flip headless without code changes:
+ *   await chromium.launch({ headless: false, ...getLaunchOptionsFromEnv() })
+ * @returns {{headless?: boolean}}
+ */
+const getLaunchOptionsFromEnv = helpers.getLaunchOptionsFromEnv;
 
 (async () => {
   try {
@@ -177,6 +188,115 @@ function getContextOptionsWithHeaders(options = {}) {
 }
 
 /**
+ * Whitelist of modules safe to require from inside the sandbox.
+ * Anything else throws a clear error. See:
+ * self-explores/context/security/prompt-injection-repro.md
+ */
+const ALLOWED_MODULES = new Set([
+  'playwright',
+  'fs',
+  'path',
+  'crypto',
+  'url',
+  'util',
+  'os',
+  './lib/helpers',
+  './lib/gpm-bridge',
+  './lib/gpm-bridge-parallel',
+]);
+
+/**
+ * Filter env vars exposed to user scripts. Only known-safe prefixes.
+ */
+function curatedEnv() {
+  const out = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (/^(PW_|GPM_|HEADLESS|SLOW_MO|NODE_ENV|TZ|LANG|HOME|USER|USERNAME|PATH)$/i.test(k)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+/**
+ * Run wrapped user code inside a restricted vm context.
+ * Pre-injects safe globals; rejects require() of non-whitelisted modules.
+ *
+ * Note: vm is NOT a hard security boundary (per Node docs). It blocks the
+ * most common prompt-injection payloads (child_process, net, http exfil)
+ * but determined attackers can still escape via prototype tricks. Defense
+ * in depth: don't run obviously hostile code.
+ */
+function runInSandbox(code, sourceFilename) {
+  // Pre-require trusted modules in main process so paths resolve correctly.
+  const playwright = require('playwright');
+  const helpers = require('./lib/helpers');
+  let gpm, gpmParallel;
+  try { gpm = require('./lib/gpm-bridge'); } catch (_) { gpm = undefined; }
+  try { gpmParallel = require('./lib/gpm-bridge-parallel'); } catch (_) { gpmParallel = undefined; }
+
+  function sandboxRequire(modName) {
+    if (!ALLOWED_MODULES.has(modName)) {
+      throw new Error(
+        `require('${modName}') blocked by playwright-skill sandbox. ` +
+        `Allowed: [${[...ALLOWED_MODULES].join(', ')}]. ` +
+        `See self-explores/context/security/prompt-injection-repro.md`
+      );
+    }
+    if (modName.startsWith('./lib/')) {
+      return require(path.join(__dirname, modName));
+    }
+    return require(modName);
+  }
+
+  const sandbox = {
+    // Pre-injected so wrapped template (chromium etc.) works without require
+    chromium: playwright.chromium,
+    firefox: playwright.firefox,
+    webkit: playwright.webkit,
+    devices: playwright.devices,
+    helpers,
+    gpm,
+    gpmParallel,
+    // Safe require
+    require: sandboxRequire,
+    // Runtime essentials
+    console,
+    setTimeout, setInterval, clearTimeout, clearInterval,
+    setImmediate, clearImmediate,
+    Buffer,
+    Promise,
+    URL, URLSearchParams,
+    TextEncoder, TextDecoder,
+    __dirname,
+    __filename: sourceFilename,
+    // Curated process (no exit, no full env, no argv)
+    process: {
+      env: curatedEnv(),
+      cwd: () => process.cwd(),
+      platform: process.platform,
+      version: process.version,
+      versions: process.versions,
+      nextTick: process.nextTick.bind(process),
+      // exit throws so caller can catch instead of killing process unconditionally
+      exit: (code) => { throw new Error(`process.exit(${code}) called from sandboxed script`); },
+    },
+  };
+
+  vm.createContext(sandbox);
+  const result = vm.runInContext(code, sandbox, { filename: sourceFilename });
+
+  // If the wrapped code is an async IIFE it returns a Promise; surface rejection.
+  if (result && typeof result.then === 'function') {
+    result.catch((err) => {
+      console.error('❌ Script error (in sandbox):', err.message);
+      if (err.stack) console.error(err.stack);
+      process.exitCode = 1;
+    });
+  }
+}
+
+/**
  * Main execution
  */
 async function main() {
@@ -204,9 +324,10 @@ async function main() {
     // Write code to temp file
     fs.writeFileSync(tempFile, code, 'utf8');
 
-    // Execute the code
+    // Execute the code in a restricted vm.Context (NOT raw require — was CVE-94 risk)
+    // See: self-explores/context/security/prompt-injection-repro.md
     console.log('🚀 Starting automation...\n');
-    require(tempFile);
+    runInSandbox(code, tempFile);
 
     // Note: Temp file will be cleaned up on next run
     // This allows long-running async operations to complete safely
